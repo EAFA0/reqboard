@@ -78,6 +78,9 @@ func runDispatch(a *Args, preview bool) *Error {
 					it.BriefFile = briefAbs
 					claimWorker(bindings, n, session, collectClaimContext(dag, bindings, n.ID).patterns)
 					claimedAny = true
+				case "sync_bindings":
+					// 维护类任务由协调器直接按 Command/Instruction 操作 .reqboard/，
+					// 不生成纯业务简报，也不领取节点租约。
 				case "cleanup_debris":
 					var brief strings.Builder
 					fmt.Fprintf(&brief, "# 清理废弃需求 · %s\n", n.Title)
@@ -138,7 +141,7 @@ func runDispatch(a *Args, preview bool) *Error {
 			sb.WriteString("  本波无可派发项。\n")
 		}
 		for _, it := range plan.Items {
-			sb.WriteString(fmt.Sprintf("\n  P%d [%s] %s  %s\n", it.Priority, it.Kind, it.NodeID, it.Title))
+			sb.WriteString(fmt.Sprintf("\n  P%d [%s] %s  %s\n", it.Priority, dispatchKindLabel(it.Kind), it.NodeID, it.Title))
 			sb.WriteString("     reason: " + it.Reason + "\n")
 			if it.BriefFile != "" {
 				sb.WriteString("     brief:  " + it.BriefFile + "（子代理简报）\n")
@@ -157,7 +160,7 @@ func runDispatch(a *Args, preview bool) *Error {
 		} else if len(plan.Deferred) > 0 {
 			sb.WriteString("\n  延后到下一波:\n")
 			for _, it := range plan.Deferred {
-				sb.WriteString(fmt.Sprintf("    - P%d [%s] %s: %s\n", it.Priority, it.Kind, it.NodeID, it.DeferReason))
+				sb.WriteString(fmt.Sprintf("    - P%d [%s] %s: %s\n", it.Priority, dispatchKindLabel(it.Kind), it.NodeID, it.DeferReason))
 			}
 		}
 		if len(plan.Active) > 0 {
@@ -195,6 +198,24 @@ func runDispatch(a *Args, preview bool) *Error {
 		ctx.Emit(sb.String(), data)
 		return nil
 	})
+}
+
+func dispatchKindLabel(kind string) string {
+	label := map[string]string{
+		"sync_bindings":  "同步绑定归属",
+		"cleanup_debris": "清理废弃残留",
+		"fix_review":     "修复审查批注",
+		"refresh_stale":  "复核过期节点",
+		"implement":      "实现节点",
+		"verify":         "执行验收",
+		"resolve_mocks":  "销 Mock",
+		"fast_review":    "快速审查",
+		"auto_done":      "自动完结",
+	}[kind]
+	if label == "" {
+		return kind
+	}
+	return label + " " + kind
 }
 
 func writeBlocked(sb *strings.Builder, title string, bs []sched.Blocker) {

@@ -327,6 +327,20 @@ function kindLabel(kind) {
   })[kind] || kind || 'Other';
 }
 
+function dispatchKindLabel(kind) {
+  return ({
+    sync_bindings: '同步绑定归属',
+    cleanup_debris: '清理废弃残留',
+    fix_review: '修复审查批注',
+    refresh_stale: '复核过期节点',
+    implement: '实现节点',
+    verify: '执行验收',
+    resolve_mocks: '销 Mock',
+    fast_review: '快速审查',
+    auto_done: '自动完结',
+  })[kind] || kind || '任务';
+}
+
 function bindingsFor(id) {
   return (state.snap && state.snap.bindings ? state.snap.bindings : []).filter((b) => b.node_id === id);
 }
@@ -717,7 +731,12 @@ function renderTop() {
     const n = (x) => (x || []).length;
     stats += ` · 无可自动推进（提案 ${n(b.waiting_approval)}, 待修 ${n(b.waiting_review)}, 外部 ${n(b.waiting_external)}, 待办 ${n(b.waiting_todo)}, 熔断 ${n(b.circuit_broken)}, 红线 ${n(b.out_of_scope)}）`;
   } else if (dp.status) {
+    const pending = [...(dp.items || []), ...(dp.deferred || [])];
+    const syncItem = pending.find((it) => it && it.kind === 'sync_bindings');
     stats += ` · 可推进 (${(dp.items || []).length} 项)`;
+    if (syncItem) {
+      stats += ` · 待${dispatchKindLabel('sync_bindings')}`;
+    }
   }
   $('top-stats').textContent = stats;
   const undoBtn = $('btn-undo');

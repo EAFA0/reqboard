@@ -557,3 +557,108 @@ func TestStaleVerificationNodeIsDispatched(t *testing.T) {
 	}
 
 }
+
+func TestSyncBindingsPrefersBrokenBindingOwnerAndMergesWorkspaceItem(t *testing.T) {
+	d := model.NewDAG("req")
+	testutil.AddNode(d, "rb-a", "A", model.ScopeMine, model.StatusPending)
+	testutil.AddNode(d, "rb-b", "B", model.ScopeMine, model.StatusImplemented)
+	testutil.AddNode(d, "rb-dep", "Deprecated", model.ScopeMine, model.StatusDeprecated)
+	rep := &audit.Report{
+		Broken: []audit.BrokenBinding{
+			{BindingID: "bd-dep", NodeID: "rb-dep", Repo: "api", File: "a.go", Symbol: "Old", Reason: "symbol not found in file"},
+			{BindingID: "bd-b", NodeID: "rb-b", Repo: "api", File: "b.go", Symbol: "Renamed", Reason: "symbol not found in file"},
+		},
+		Orphan: []audit.Entry{
+			{Repo: "api", File: "a.go", Symbol: "OrphanA"},
+			{Repo: "api", File: "b.go", Symbol: "OrphanB"},
+		},
+	}
+	p := Compute(d, model.NewBindings(), rep, Options{MaxParallel: 10})
+	var syncItems []Item
+	for _, it := range p.Items {
+		if it.Kind == "sync_bindings" {
+			syncItems = append(syncItems, it)
+		}
+	}
+	if len(syncItems) != 1 {
+		t.Fatalf("expected exactly one workspace-level sync_bindings item, got %+v", p.Items)
+	}
+	it := syncItems[0]
+	if it.Priority != 0 || it.NodeID != "rb-b" || it.Command != "reqboard check --all" {
+		t.Fatalf("unexpected sync_bindings item: %+v", it)
+	}
+	if !strings.Contains(it.Title, "B") || !strings.Contains(it.Title, "同步绑定归属") {
+		t.Fatalf("title = %q", it.Title)
+	}
+	for _, want := range []string{"存在 2 处失效绑定、2 处未归因改动", "api:b.go::Renamed", "api:a.go::OrphanA"} {
+		if !strings.Contains(it.Reason, want) {
+			t.Fatalf("reason missing %q: %s", want, it.Reason)
+		}
+	}
+	for _, want := range []string{"reqboard unbind", "reqboard bind", "reqboard check --all", "git checkout", "human_required"} {
+		if !strings.Contains(it.Instruction, want) {
+			t.Fatalf("instruction missing %q: %s", want, it.Instruction)
+		}
+	}
+}
+
+func TestSyncBindingsFallsBackToOrphanScopeThenSortedMineNode(t *testing.T) {
+	d := model.NewDAG("req")
+	testutil.AddNode(d, "rb-z", "Z", model.ScopeMine, model.StatusPending)
+	held := testutil.AddNode(d, "rb-a", "A", model.ScopeMine, model.StatusPending)
+	held.Hold = true
+	testutil.AddNode(d, "rb-b", "B", model.ScopeMine, model.StatusPending)
+	testutil.AddNode(d, "rb-oos", "OOS", model.ScopeOutOfScope, model.StatusPending)
+
+	bindings := model.NewBindings()
+	bindings.Bindings = append(bindings.Bindings, model.Binding{
+		ID: "bd-b", NodeID: "rb-b", Repo: "api", File: "svc/b.go", Symbol: "B",
+		Granularity: "symbol", Role: "impl", Why: "x", BoundAt: model.Now(),
+	})
+	rep := &audit.Report{
+		Orphan: []audit.Entry{{Repo: "api", File: "svc/b.go", Symbol: "Orphan"}},
+	}
+	p := Compute(d, bindings, rep, Options{MaxParallel: 10})
+	if len(p.Items) == 0 || p.Items[0].Kind != "sync_bindings" || p.Items[0].NodeID != "rb-b" {
+		t.Fatalf("expected orphan-scope host rb-b, got %+v", p.Items)
+	}
+
+	// No in-scope binding match: fall back to first sorted non-hold mine node.
+	rep.Orphan = []audit.Entry{{Repo: "api", File: "other.go", Symbol: "Other"}}
+	p = Compute(d, bindings, rep, Options{MaxParallel: 10})
+	if len(p.Items) == 0 || p.Items[0].Kind != "sync_bindings" || p.Items[0].NodeID != "rb-b" {
+		t.Fatalf("expected deterministic fallback host rb-b, got %+v", p.Items)
+	}
+	// rb-b done/hold still leaves rb-z as deterministic host; held rb-a never hosts.
+	d.Node("rb-b").Hold = true
+	p = Compute(d, bindings, rep, Options{MaxParallel: 10})
+	if len(p.Items) == 0 || p.Items[0].Kind != "sync_bindings" || p.Items[0].NodeID != "rb-z" {
+		t.Fatalf("expected fallback host rb-z, got %+v", p.Items)
+	}
+}
+
+func TestSyncBindingsDefersWhenWorkspaceHasActiveWorker(t *testing.T) {
+	d := model.NewDAG("req")
+	testutil.AddNode(d, "rb-a", "A", model.ScopeMine, model.StatusPending)
+	live := testutil.AddNode(d, "rb-live", "Live", model.ScopeMine, model.StatusInProgress)
+	live.SessionID = "s-1"
+	rep := &audit.Report{
+		Broken: []audit.BrokenBinding{{BindingID: "bd-a", NodeID: "rb-a", Repo: "api", File: "a.go", Symbol: "Old"}},
+	}
+	p := Compute(d, model.NewBindings(), rep, Options{MaxParallel: 10})
+	if len(p.Items) != 0 {
+		t.Fatalf("active worker should defer sync_bindings, got items=%+v", p.Items)
+	}
+	found := false
+	for _, it := range p.Deferred {
+		if it.Kind == "sync_bindings" && it.NodeID == "rb-a" && it.Deferred {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("sync_bindings missing from deferred: %+v", p.Deferred)
+	}
+	if p.Status != "RUNNING" {
+		t.Fatalf("status = %s, want RUNNING", p.Status)
+	}
+}

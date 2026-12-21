@@ -103,7 +103,6 @@ func ComputeHumanActions(dag *model.DAG) []HumanAction {
 	return out
 }
 
-
 // Item is one dispatchable work unit.
 type Item struct {
 	Priority    int      `json:"priority"`
@@ -214,7 +213,7 @@ func Compute(dag *model.DAG, bindings *model.Bindings, rep *audit.Report, opts O
 		candidates = append(candidates, it)
 	}
 
-	// P0: debris cleanup, review fixes, stale refreshes.
+	// P0: debris cleanup, binding sync, review fixes, stale refreshes.
 	debris := map[string][]string{}
 	for _, e := range rep.ToDelete {
 		for _, id := range e.NodeIDs {
@@ -237,6 +236,25 @@ func Compute(dag *model.DAG, bindings *model.Bindings, rep *audit.Report, opts O
 			Command:     "reqboard check --all",
 			Instruction: fmt.Sprintf("删除上述残留代码后运行 `reqboard unbind <binding-id>`，直到 `reqboard check --all` 不再报 To-Delete（节点 %s 已 deprecated，不可 claim）", id),
 		})
+	}
+	if rep != nil && (len(rep.Broken) > 0 || len(rep.Orphan) > 0) {
+		if host := syncBindingsHost(dag, bindings, rep); host != nil {
+			item := Item{
+				Priority: 0, Kind: "sync_bindings", NodeID: host.ID,
+				Title:       host.Title + " · 同步绑定归属",
+				Reason:      syncBindingsReason(rep),
+				Command:     "reqboard check --all",
+				Instruction: syncBindingsInstruction,
+			}
+			if len(p.Active) > 0 {
+				seen[host.ID] = true
+				item.Deferred = true
+				item.DeferReason = "工作区存在活跃 worker，避免并发写冲突，排入下一波"
+				p.Deferred = append(p.Deferred, item)
+			} else {
+				addCandidate(item)
+			}
+		}
 	}
 	for _, n := range dag.Nodes {
 		if !eligible(n) {
@@ -519,6 +537,79 @@ func Compute(dag *model.DAG, bindings *model.Bindings, rep *audit.Report, opts O
 		p.Status = "QUIESCENT"
 	}
 	return p
+}
+
+const syncBindingsInstruction = "仅维护 `.reqboard/` 绑定归属：核对最新代码与 commit，对失效绑定执行 `reqboard unbind <binding-id>` 或改绑到真实符号，对需求内新增/未归因改动执行 `reqboard bind` / `reqboard bind-batch` 绑定到对应功能节点，直到 `reqboard check --all` 归零；严禁使用 `git checkout` 回退、修改或删除任何人类业务代码；确属与本需求无关的越界改动时不动代码并升级人工确认（human_required）。"
+
+// syncBindingsHost selects one real mine node as the workspace-level host for
+// the single P0 sync_bindings maintenance candidate. Preference order:
+// broken-binding owner, orphan-diff in-scope owner, then first schedulable mine
+// node by ID. Out-of-scope/deprecated/held/actively-leased nodes never host.
+func syncBindingsHost(dag *model.DAG, bindings *model.Bindings, rep *audit.Report) *model.Node {
+	if dag == nil || rep == nil {
+		return nil
+	}
+	eligible := func(n *model.Node) bool {
+		return n != nil && n.Scope == model.ScopeMine &&
+			n.Status != model.StatusDeprecated && !n.Hold && !n.HasActiveWorker()
+	}
+	if len(rep.Broken) > 0 {
+		for _, bb := range rep.Broken {
+			if n := dag.Node(bb.NodeID); eligible(n) {
+				return n
+			}
+		}
+	}
+	sorted := make([]*model.Node, 0, len(dag.Nodes))
+	for _, n := range dag.Nodes {
+		if n != nil {
+			sorted = append(sorted, n)
+		}
+	}
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+	if len(rep.Orphan) > 0 {
+		for _, e := range rep.Orphan {
+			for _, n := range sorted {
+				if eligible(n) && audit.InNodeScope(e, n, bindings) {
+					return n
+				}
+			}
+		}
+	}
+	for _, n := range sorted {
+		if eligible(n) {
+			return n
+		}
+	}
+	return nil
+}
+
+func syncBindingsReason(rep *audit.Report) string {
+	reason := fmt.Sprintf("存在 %d 处失效绑定、%d 处未归因改动", len(rep.Broken), len(rep.Orphan))
+	samples := make([]string, 0, 3)
+	for _, bb := range rep.Broken {
+		if len(samples) >= 3 {
+			break
+		}
+		sample := fmt.Sprintf("%s:%s::%s", bb.Repo, bb.File, bb.Symbol)
+		if bb.BindingID != "" {
+			sample = bb.BindingID + " " + sample
+		}
+		if bb.Reason != "" {
+			sample += "（" + bb.Reason + "）"
+		}
+		samples = append(samples, sample)
+	}
+	for _, e := range rep.Orphan {
+		if len(samples) >= 3 {
+			break
+		}
+		samples = append(samples, fmt.Sprintf("%s:%s::%s", e.Repo, e.File, e.Symbol))
+	}
+	if len(samples) > 0 {
+		reason += "：" + strings.Join(samples, "；")
+	}
+	return reason
 }
 
 func mockUpstream(dag *model.DAG, id string) string {
