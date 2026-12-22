@@ -116,8 +116,8 @@ func runClaim(a *Args, rest []string) *Error {
 
 		n.Status = model.StatusInProgress
 		claimWorker(bindings, n, session, patterns)
-		if err := ctx.SaveBindings(bindings, "claim", id, session); err != nil {
-			return err
+		if err := ctx.Store.SaveBindings(bindings); err != nil {
+			return fail("save bindings.json: %v", err)
 		}
 		if err := ctx.SaveDAG(dag, "claim", id, "session="+session); err != nil {
 			return err
@@ -223,7 +223,7 @@ func buildClaimInlinePayload(
 	if n.Description != "" {
 		sb.WriteString("  描述: " + n.Description + "\n")
 	}
-	writeClaimBodySections(&sb, n, dag, doc, sources, redlines, in, nodeBindings, notes, false)
+	writeClaimInlineBodySections(&sb, n, dag, doc, sources, redlines, in, nodeBindings, notes)
 	sb.WriteString("\n—— 实施规则 ——\n按需求和剪枝约束实现，执行定向验证。\n")
 	fmt.Fprintf(&sb, "绑定生产改动：reqboard bind %s --repo <r> --file <f> --symbol <s> --role impl|mock|helper --why <理由>\n", n.ID)
 	fmt.Fprintf(&sb, "完结：reqboard done %s --evidence <证据>；仍有阻塞时更新 implemented 或 mocked 并释放租约。\n", n.ID)
@@ -256,7 +256,7 @@ func buildClaimPureBrief(
 	if n.Description != "" {
 		sb.WriteString("  任务描述与验收口径: " + n.Description + "\n")
 	}
-	writeClaimBodySections(&sb, n, dag, doc, sources, redlines, in, nodeBindings, notes, true)
+	writeClaimBriefBodySections(&sb, n, dag, doc, sources, redlines, in, nodeBindings, notes)
 	sb.WriteString("\n## 任务与回报\n")
 	if n.IsVerification() && len(notes) == 0 {
 		sb.WriteString("按验收口径验证，回报场景、实测结果和缺陷位置。\n")
@@ -267,7 +267,7 @@ func buildClaimPureBrief(
 	return sb.String()
 }
 
-func writeClaimBodySections(
+func writeClaimInlineBodySections(
 	sb *strings.Builder,
 	n *model.Node,
 	dag *model.DAG,
@@ -277,86 +277,137 @@ func writeClaimBodySections(
 	in []*model.Edge,
 	nodeBindings []model.Binding,
 	notes []model.ReviewNote,
-	pureBrief bool,
 ) {
+	writeClaimConstraints(sb, n, dag)
+	writeClaimDecisions(sb, n)
+	writeClaimPRDSection(sb, n, dag, doc, sources,
+		"\n—— 锚定 PRD 原文（只改这些功能点覆盖的行为） ——\n",
+		"  [WARN] .reqboard/prd.md 为空或缺失，请先 `reqboard prd init <src.md>`。\n")
+	writeClaimRefsSection(sb, n)
+	writeClaimRedlines(sb, redlines, doc, sources)
+	writeClaimUpstreamSection(sb, n, dag, in, describeClaimInlineFrom,
+		"    [BLOCK] 该入边会阻塞 done，拆 Mock/重核后切回 hard。\n")
+	writeClaimBindingsSection(sb, nodeBindings,
+		"\n—— 本节点已有绑定（bindings） ——\n", formatClaimInlineBinding)
+	writeClaimMocks(sb, n)
+	writeClaimNotes(sb, n, dag, doc, sources, notes)
+}
+
+func writeClaimBriefBodySections(
+	sb *strings.Builder,
+	n *model.Node,
+	dag *model.DAG,
+	doc *prd.Document,
+	sources map[string]*prd.Document,
+	redlines []*model.Node,
+	in []*model.Edge,
+	nodeBindings []model.Binding,
+	notes []model.ReviewNote,
+) {
+	writeClaimConstraints(sb, n, dag)
+	writeClaimDecisions(sb, n)
+	writeClaimPRDSection(sb, n, dag, doc, sources,
+		"\n—— 需求原文（只实现这些条目覆盖的行为） ——\n",
+		"  [WARN] 需求原文未提供，请以任务描述为准或在疑问处回报协调者。\n")
+	writeClaimRefsSection(sb, n)
+	writeClaimRedlines(sb, redlines, doc, sources)
+	writeClaimUpstreamSection(sb, n, dag, in, describeClaimBriefFrom,
+		"    [注意] 该上游尚未最终就绪，可按接口契约/Mock 并行开发，并在回报中注明遗留 Mock 点。\n")
+	writeClaimBindingsSection(sb, nodeBindings,
+		"\n—— 当前已关联的代码范围 ——\n", formatClaimBriefBinding)
+	writeClaimMocks(sb, n)
+	writeClaimNotes(sb, n, dag, doc, sources, notes)
+}
+
+func writeClaimConstraints(sb *strings.Builder, n *model.Node, dag *model.DAG) {
 	if dag != nil {
 		globalCs, partialCs := dag.ConstraintsForNode(n)
 		writeConstraintsSection(sb, "—— 全局约束 ——", globalCs)
 		writeConstraintsSection(sb, "—— 局部约束 ——", partialCs)
 	}
-	var decisions, otherRefs []model.ExternalRef
+}
+
+func writeClaimDecisions(sb *strings.Builder, n *model.Node) {
+	var decisions []model.ExternalRef
 	for _, r := range n.Refs {
 		if r.Kind == model.RefDecision {
 			decisions = append(decisions, r)
-		} else {
+		}
+	}
+	if len(decisions) == 0 {
+		return
+	}
+	sb.WriteString("\n—— 人类拍板结论（最高优先级，与旧 PRD 冲突时按此覆写） ——\n")
+	for _, r := range decisions {
+		sb.WriteString(fmt.Sprintf("  - [decision] %s\n", r.Title))
+		if r.URL != "" {
+			sb.WriteString("      url: " + r.URL + "\n")
+		}
+		if r.Quote != "" {
+			sb.WriteString("      原话: " + r.Quote + "\n")
+		}
+	}
+}
+
+func writeClaimPRDSection(sb *strings.Builder, n *model.Node, dag *model.DAG, doc *prd.Document, sources map[string]*prd.Document, heading, missingWarning string) {
+	sb.WriteString(heading)
+	if doc == nil && len(sources) == 0 {
+		sb.WriteString(missingWarning)
+		return
+	}
+	ignoredSet := ignoredAnchorSet(dag)
+	notedSupplementalRule := false
+	for _, ref := range n.PRDRefs {
+		if ignoredSet[ref] {
+			continue
+		}
+		b, prefix := anchorBlock(ref, doc, sources)
+		if b == nil {
+			sb.WriteString(fmt.Sprintf("  [MISSING] %s（锚点不存在，可能已被同步删除或补充来源已移除）\n", ref))
+			continue
+		}
+		if prefix != prd.DefaultPrefix {
+			src := dag.Source(prefix)
+			title := prefix
+			if src != nil {
+				title = src.Title
+			}
+			if !notedSupplementalRule {
+				sb.WriteString("  [补充依据 — 与主 PRD 冲突时仅按人类拍板 decision 覆写，否则禁自行裁决，先列冲突向人类确认]\n")
+				notedSupplementalRule = true
+			}
+			sb.WriteString(fmt.Sprintf("  [补充来源: %s (%s)]\n", title, sourceKind(src)))
+		}
+		sb.WriteString(fmt.Sprintf("  <!-- @%s -->\n", b.Anchor))
+		for _, line := range strings.Split(b.Text, "\n") {
+			sb.WriteString("  " + line + "\n")
+		}
+	}
+}
+
+func writeClaimRefsSection(sb *strings.Builder, n *model.Node) {
+	var otherRefs []model.ExternalRef
+	for _, r := range n.Refs {
+		if r.Kind != model.RefDecision {
 			otherRefs = append(otherRefs, r)
 		}
 	}
-	if len(decisions) > 0 {
-		sb.WriteString("\n—— 人类拍板结论（最高优先级，与旧 PRD 冲突时按此覆写） ——\n")
-		for _, r := range decisions {
-			sb.WriteString(fmt.Sprintf("  - [decision] %s\n", r.Title))
-			if r.URL != "" {
-				sb.WriteString("      url: " + r.URL + "\n")
-			}
-			if r.Quote != "" {
-				sb.WriteString("      原话: " + r.Quote + "\n")
-			}
+	if len(otherRefs) == 0 {
+		return
+	}
+	sb.WriteString("\n—— 外部参考依据（refs） ——\n")
+	for _, r := range otherRefs {
+		sb.WriteString(fmt.Sprintf("  - [%s] %s\n", r.Kind, r.Title))
+		if r.URL != "" {
+			sb.WriteString("      url: " + r.URL + "\n")
+		}
+		if r.Quote != "" {
+			sb.WriteString("      原话: " + r.Quote + "\n")
 		}
 	}
-	if pureBrief {
-		sb.WriteString("\n—— 需求原文（只实现这些条目覆盖的行为） ——\n")
-	} else {
-		sb.WriteString("\n—— 锚定 PRD 原文（只改这些功能点覆盖的行为） ——\n")
-	}
-	if doc == nil && len(sources) == 0 {
-		if pureBrief {
-			sb.WriteString("  [WARN] 需求原文未提供，请以任务描述为准或在疑问处回报协调者。\n")
-		} else {
-			sb.WriteString("  [WARN] .reqboard/prd.md 为空或缺失，请先 `reqboard prd init <src.md>`。\n")
-		}
-	} else {
-		ignoredSet := ignoredAnchorSet(dag)
-		notedSupplementalRule := false
-		for _, ref := range n.PRDRefs {
-			if ignoredSet[ref] {
-				continue
-			}
-			b, prefix := anchorBlock(ref, doc, sources)
-			if b == nil {
-				sb.WriteString(fmt.Sprintf("  [MISSING] %s（锚点不存在，可能已被同步删除或补充来源已移除）\n", ref))
-				continue
-			}
-			if prefix != prd.DefaultPrefix {
-				src := dag.Source(prefix)
-				title := prefix
-				if src != nil {
-					title = src.Title
-				}
-				if !notedSupplementalRule {
-					sb.WriteString("  [补充依据 — 与主 PRD 冲突时仅按人类拍板 decision 覆写，否则禁自行裁决，先列冲突向人类确认]\n")
-					notedSupplementalRule = true
-				}
-				sb.WriteString(fmt.Sprintf("  [补充来源: %s (%s)]\n", title, sourceKind(src)))
-			}
-			sb.WriteString(fmt.Sprintf("  <!-- @%s -->\n", b.Anchor))
-			for _, line := range strings.Split(b.Text, "\n") {
-				sb.WriteString("  " + line + "\n")
-			}
-		}
-	}
-	if len(otherRefs) > 0 {
-		sb.WriteString("\n—— 外部参考依据（refs） ——\n")
-		for _, r := range otherRefs {
-			sb.WriteString(fmt.Sprintf("  - [%s] %s\n", r.Kind, r.Title))
-			if r.URL != "" {
-				sb.WriteString("      url: " + r.URL + "\n")
-			}
-			if r.Quote != "" {
-				sb.WriteString("      原话: " + r.Quote + "\n")
-			}
-		}
-	}
+}
+
+func writeClaimRedlines(sb *strings.Builder, redlines []*model.Node, doc *prd.Document, sources map[string]*prd.Document) {
 	if len(redlines) > 0 {
 		sb.WriteString("\n—— 本期不做 ——\n")
 	}
@@ -384,6 +435,9 @@ func writeClaimBodySections(
 		}
 		sb.WriteString(line + "\n")
 	}
+}
+
+func writeClaimUpstreamSection(sb *strings.Builder, n *model.Node, dag *model.DAG, in []*model.Edge, describeFrom func(*model.Node, string) string, mockedNote string) {
 	if len(in) > 0 {
 		sb.WriteString("\n—— 上游依赖契约 ——\n")
 	}
@@ -391,11 +445,7 @@ func writeClaimBodySections(
 		from := dag.Node(ed.From)
 		fromDesc := ed.From + " (missing)"
 		if from != nil {
-			if pureBrief {
-				fromDesc = fmt.Sprintf("%s %s (%s)", from.ID, from.Title, from.Status)
-			} else {
-				fromDesc = fmt.Sprintf("%s (%s)", ed.From, from.Status)
-			}
+			fromDesc = describeFrom(from, ed.From)
 		}
 		line := fmt.Sprintf("  [%s] %s -> %s", ed.Kind, fromDesc, n.ID)
 		if ed.Note != "" {
@@ -403,70 +453,83 @@ func writeClaimBodySections(
 		}
 		sb.WriteString(line + "\n")
 		if ed.Kind == model.EdgeMocked || ed.Kind == model.EdgeStale {
-			if pureBrief {
-				sb.WriteString("    [注意] 该上游尚未最终就绪，可按接口契约/Mock 并行开发，并在回报中注明遗留 Mock 点。\n")
-			} else {
-				sb.WriteString("    [BLOCK] 该入边会阻塞 done，拆 Mock/重核后切回 hard。\n")
-			}
+			sb.WriteString(mockedNote)
 		}
 	}
-	if len(nodeBindings) > 0 {
-		if pureBrief {
-			sb.WriteString("\n—— 当前已关联的代码范围 ——\n")
-		} else {
-			sb.WriteString("\n—— 本节点已有绑定（bindings） ——\n")
-		}
-		for _, b := range nodeBindings {
-			sym := b.Symbol
-			if sym == "" {
-				sym = "(file)"
-			}
-			var line string
-			if pureBrief {
-				line = fmt.Sprintf("  - %s:%s::%s [role=%s]", b.Repo, b.File, sym, b.Role)
-			} else {
-				line = fmt.Sprintf("  - %s %s:%s::%s [role=%s]", b.ID, b.Repo, b.File, sym, b.Role)
-			}
-			if b.Why != "" {
-				line += "  why: " + b.Why
-			}
-			sb.WriteString(line + "\n")
-		}
+}
+
+func describeClaimInlineFrom(from *model.Node, edgeFrom string) string {
+	return fmt.Sprintf("%s (%s)", edgeFrom, from.Status)
+}
+
+func describeClaimBriefFrom(from *model.Node, _ string) string {
+	return fmt.Sprintf("%s %s (%s)", from.ID, from.Title, from.Status)
+}
+
+func writeClaimBindingsSection(sb *strings.Builder, nodeBindings []model.Binding, heading string, formatLine func(model.Binding, string) string) {
+	if len(nodeBindings) == 0 {
+		return
 	}
+	sb.WriteString(heading)
+	for _, b := range nodeBindings {
+		sym := b.Symbol
+		if sym == "" {
+			sym = "(file)"
+		}
+		line := formatLine(b, sym)
+		if b.Why != "" {
+			line += "  why: " + b.Why
+		}
+		sb.WriteString(line + "\n")
+	}
+}
+
+func formatClaimInlineBinding(b model.Binding, sym string) string {
+	return fmt.Sprintf("  - %s %s:%s::%s [role=%s]", b.ID, b.Repo, b.File, sym, b.Role)
+}
+
+func formatClaimBriefBinding(b model.Binding, sym string) string {
+	return fmt.Sprintf("  - %s:%s::%s [role=%s]", b.Repo, b.File, sym, b.Role)
+}
+
+func writeClaimMocks(sb *strings.Builder, n *model.Node) {
 	if mocks := n.PendingMocks(); len(mocks) > 0 {
 		sb.WriteString("\n—— 已知 Mock 债 ——\n")
 		for _, m := range mocks {
 			fmt.Fprintf(sb, "  - %s %s\n", m.ID, m.Desc)
 		}
 	}
-	if len(notes) > 0 {
-		shown := ignoredAnchorSet(dag)
-		for _, ref := range n.PRDRefs {
-			shown[ref] = true
+}
+
+func writeClaimNotes(sb *strings.Builder, n *model.Node, dag *model.DAG, doc *prd.Document, sources map[string]*prd.Document, notes []model.ReviewNote) {
+	if len(notes) == 0 {
+		return
+	}
+	shown := ignoredAnchorSet(dag)
+	for _, ref := range n.PRDRefs {
+		shown[ref] = true
+	}
+	sb.WriteString("\n—— 未关闭 Review 批注（必须逐条修复） ——\n")
+	for _, r := range notes {
+		var meta []string
+		if r.PRDRef != "" {
+			meta = append(meta, "prd_ref="+r.PRDRef)
 		}
-		sb.WriteString("\n—— 未关闭 Review 批注（必须逐条修复） ——\n")
-		for _, r := range notes {
-			var meta []string
-			if r.PRDRef != "" {
-				meta = append(meta, "prd_ref="+r.PRDRef)
-			}
-			if r.Target != "" {
-				meta = append(meta, "target="+r.Target)
-			}
-			metaText := ""
-			if len(meta) > 0 {
-				metaText = " [" + strings.Join(meta, " | ") + "]"
-			}
-			sb.WriteString(fmt.Sprintf("  - %s%s: %s\n", r.ID, metaText, r.Comment))
-			if r.PRDRef != "" && !shown[r.PRDRef] {
-				shown[r.PRDRef] = true
-				if b, _ := anchorBlock(r.PRDRef, doc, sources); b != nil {
-					sb.WriteString(fmt.Sprintf("      需求原文 (@%s): %s\n", b.Anchor, strings.ReplaceAll(strings.TrimSpace(b.Text), "\n", " ")))
-				}
+		if r.Target != "" {
+			meta = append(meta, "target="+r.Target)
+		}
+		metaText := ""
+		if len(meta) > 0 {
+			metaText = " [" + strings.Join(meta, " | ") + "]"
+		}
+		sb.WriteString(fmt.Sprintf("  - %s%s: %s\n", r.ID, metaText, r.Comment))
+		if r.PRDRef != "" && !shown[r.PRDRef] {
+			shown[r.PRDRef] = true
+			if b, _ := anchorBlock(r.PRDRef, doc, sources); b != nil {
+				sb.WriteString(fmt.Sprintf("      需求原文 (@%s): %s\n", b.Anchor, strings.ReplaceAll(strings.TrimSpace(b.Text), "\n", " ")))
 			}
 		}
 	}
-
 }
 
 func writeBriefFile(outPath, content string) (string, error) {

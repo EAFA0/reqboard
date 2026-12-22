@@ -93,14 +93,15 @@ func subcommandHelp(cmd string, pos []string) string {
                 推荐协调者派发不感知 ReqBoard 的子代理时使用，避免子代理触碰控制面并防止协调者上下文膨胀。
 `
 	case "bind":
-		return `用法: reqboard bind <node-id> --repo <r> --file <f> [--file <f2>...] --symbol <s1[,s2]> [--symbol <s3>...] [--role impl|mock|test|helper] --why "<理由>" [--partial "<提示>"] [--session <sid>] [--keep-status] [--json]
-      reqboard bind <node-id> --repo <r> --file <f> [--file <f2>...] --all-symbols [--role impl|mock|test|helper] --why "<理由>" [--keep-status] [--json]
+		return `用法: reqboard bind <node-id> --repo <r> --file <f> [--file <f2>...] --symbol <s1[,s2]> [--symbol <s3>...] [--role impl|mock|test|helper] --why "<理由>" [--partial "<提示>"] [--session <sid>] [--keep-status] [--mark-stale] [--json]
+      reqboard bind <node-id> --repo <r> --file <f> [--file <f2>...] --all-symbols [--role impl|mock|test|helper] --why "<理由>" [--keep-status] [--mark-stale] [--json]
       reqboard bind --batch <spec.json|-> [--json]
 说明: 仅 scope=mine 允许 bind；生产代码绑 impl，手写 mock 绑 mock，辅助/胶水函数绑 helper（仍归属当前业务节点，UI 默认折叠降噪）；不要绑单测。
   - 单文件多符号可重复传 --symbol 或逗号分隔，一次落盘只占 1 步 undo；
   - 多文件仅支持配合 --all-symbols（同仓只跑 1 次 git diff）；按符号精细绑定不同文件请用 reqboard bind --batch -；
+  - --mark-stale 必须与 --keep-status 同用：仅用于受控同步已 done（非 hold）mine 节点的本需求内新增归属或失效绑定，保持 done 不变、不写 done 事件，并自动标 stale 交后续独立复核（refresh_stale）；缺任一参数或节点 hold 仍拒绝；
   - bind --batch - 从 stdin 读 JSON，单次 flock 原子执行 unbind_broken → unbind → bind，任意一项校验失败整批不落盘，全部成功只占 1 步 undo。
-    协议: {"unbind_broken":true,"unbind_broken_node":"","unbind":["bd-1"],"keep_status":false,"bind":[{"node_id":"rb-a","repo":"issue_api","file":"handler/a.go","files":["handler/a.go","handler/b.go"],"symbol":"","symbols":["SearchIssues"],"all_symbols":true,"partial":"","role":"impl","why":"PRD 3.1","keep_status":false}]}
+    协议: {"unbind_broken":true,"unbind_broken_node":"","unbind":["bd-1"],"keep_status":false,"mark_stale":false,"bind":[{"node_id":"rb-a","repo":"issue_api","file":"handler/a.go","files":["handler/a.go","handler/b.go"],"symbol":"","symbols":["SearchIssues"],"all_symbols":true,"partial":"","role":"impl","why":"PRD 3.1","keep_status":false,"mark_stale":false}]}
 `
 	case "unbind":
 		return `用法: reqboard unbind <binding-id> [<binding-id> ...] [--json]

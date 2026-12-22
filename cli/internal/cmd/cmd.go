@@ -46,7 +46,7 @@ var boolFlags = map[string]bool{
 	"undo": true, "strict": true, "merge": true,
 	"allow-unknown-refs": true, "no-layout": true, "force": true,
 	"reset-attempts": true, "auto-layout": true, "unmock-downstream": true,
-	"all-symbols": true, "keep-status": true, "include-external": true,
+	"all-symbols": true, "keep-status": true, "mark-stale": true, "include-external": true,
 	"redefine":         true,
 	"replace-evidence": true,
 	"unmapped":         true, "neighbors": true, "history": true,
@@ -416,9 +416,10 @@ func usage() string {
   reqboard node review <id> --pass | --request-changes --note ... | --resolve <rv-id,...> | --move <rv-id,...> --to <node_id>
   reqboard edge add|update|remove ...
   reqboard claim <id> [--session <sid>] [--lease <repo:glob>...] [--out <file>]
-  reqboard bind <id> --repo <r> --file <f> [--file <f2>...] --symbol <s1[,s2]> [--symbol <s3>...] [--partial <hint>] [--role impl|mock|test|helper] --why <reason> [--session <sid>]
-  reqboard bind <id> --repo <r> --file <f> [--file <f2>...] --all-symbols [--keep-status] [--role impl|mock|test|helper] --why <reason>
+  reqboard bind <id> --repo <r> --file <f> [--file <f2>...] --symbol <s1[,s2]> [--symbol <s3>...] [--partial <hint>] [--role impl|mock|test|helper] --why <reason> [--session <sid>] [--keep-status] [--mark-stale]
+  reqboard bind <id> --repo <r> --file <f> [--file <f2>...] --all-symbols [--keep-status] [--mark-stale] [--role impl|mock|test|helper] --why <reason>
     # 多文件仅支持配合 --all-symbols；按文件/符号精细批处理用 reqboard bind --batch -。
+    # 已 done（非 hold）mine 节点同步本需求内归属须同时带 --keep-status --mark-stale：保持 done、不写 done 事件并自动标 stale 交独立复核。
   reqboard bind --batch <spec.json|->   # 单次 flock 原子执行 unbind_broken → unbind → bind 多节点批处理
   reqboard unbind <binding-id> [<binding-id> ...] [--json]   # 支持逗号分隔
   reqboard unbind --broken [--node <node-id>] [--json]       # 一键清理失效绑定（仅 BrokenBindings）

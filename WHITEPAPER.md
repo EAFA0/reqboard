@@ -42,7 +42,7 @@ ReqBoard 以纯 Go 标准库编译为单二进制 CLI，并通过 `go:embed` 内
 ### RB-04 多仓双向符号归因与全仓审计
 - 基于纯 Go 标准库解析单仓/多仓 Git Diff 与符号/Hunk 变更，支持将改动绑定到功能节点并按 Git 作者过滤无关改动。
 - 实现双向孤儿与红线拦截：需求侧拦 `Unmapped PRD`；代码侧拦 `Forbidden`（碰禁改路径）、`Orphan Diff`（改动未归属合法节点）、`To-Delete`（已废弃节点残留代码）与 `Broken Binding`（绑定失效）。
-- 出现 `Orphan Diff` 或 `Broken Binding` 时，调度自动产出工作区级 P0 `sync_bindings` 维护候选（合并为最多 1 条并选真实 `mine` 节点承载），指引仅核对最新代码与 commit、维护 `.reqboard/` 绑定归属直至 `reqboard check --all` 归零，严禁 `git checkout` 回退或删除人类业务代码。
+- 出现 `Orphan Diff` 或 `Broken Binding` 时，调度自动产出工作区级 P0 `sync_bindings` 维护候选（合并为最多 1 条并选真实 `mine` 节点承载），指引仅核对最新代码与 commit、维护 `.reqboard/` 绑定归属直至 `reqboard check --all` 归零；对已 `done`（非 `hold`）`mine` 节点须用 `--keep-status --mark-stale` 受控同步归属（保持 `done`、不写 `done` 事件并自动标 `stale` 交后续独立复核），严禁 `git checkout` 回退或删除人类业务代码。
 
 ### RB-05 省 Token 的 CLI 调度闭环、预制 Prompt 与只读查询
 - 规则随 CLI 输出按需实时注入，所有调度与查询接口支持紧凑 JSON（`--compact --json`）；尽量少命令拿齐信息、一次批量结算，**把 Token 预算省给开发、测试与 Review**。

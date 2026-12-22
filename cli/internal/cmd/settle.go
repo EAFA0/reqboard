@@ -127,7 +127,7 @@ func runSettle(a *Args, rest []string) *Error {
 
 		// 2. Batch bind (shared schema & validation with `bind --batch`).
 		if len(spec.Bind) > 0 {
-			ops, berr := buildBindOps(spec.Bind, false, a.Bool("force"), a.Str("session"), "settle bind")
+			ops, berr := buildBindOps(spec.Bind, false, false, a.Bool("force"), a.Str("session"), "settle bind")
 			if berr != nil {
 				return berr
 			}
@@ -140,7 +140,7 @@ func runSettle(a *Args, rest []string) *Error {
 			if res.created > 0 || res.updated > 0 {
 				bindingsDirty = true
 			}
-			if res.statusChanged {
+			if res.statusChanged || res.staleChanged {
 				dagDirty = true
 			}
 		}

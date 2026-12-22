@@ -27,6 +27,7 @@ type bindOp struct {
 	Role       string
 	Why        string
 	KeepStatus bool
+	MarkStale  bool
 	Force      bool
 	Session    string
 }
@@ -77,7 +78,57 @@ type bindOutcome struct {
 	created       int
 	updated       int
 	statusChanged bool
+	staleChanged  bool
+	staleNodeIDs  []string
+	staleReasons  map[string]string
 	nodeIDs       []string
+}
+
+func (o *bindOutcome) markStale(n *model.Node, reason string) {
+	if n == nil || !n.SetStale(reason) {
+		return
+	}
+	n.UpdatedAt = model.Now()
+	o.staleChanged = true
+	o.staleNodeIDs = appendUniqueStr(o.staleNodeIDs, n.ID)
+	if o.staleReasons == nil {
+		o.staleReasons = map[string]string{}
+	}
+	o.staleReasons[n.ID] = reason
+}
+
+func (o *bindOutcome) staleDetail() string {
+	parts := make([]string, 0, len(o.staleNodeIDs))
+	for _, id := range o.staleNodeIDs {
+		if reason := o.staleReasons[id]; reason != "" {
+			parts = append(parts, id+": "+reason)
+		} else {
+			parts = append(parts, id)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+func doneBindStaleReason(repoName, file string, symbols []string) string {
+	ref := repoName + ":" + file
+	shown := make([]string, 0, 2)
+	for _, sym := range symbols {
+		if sym == "" {
+			shown = append(shown, "(file)")
+		} else {
+			shown = append(shown, sym)
+		}
+		if len(shown) == 2 {
+			break
+		}
+	}
+	if len(shown) > 0 {
+		ref += "::" + strings.Join(shown, ",")
+		if len(symbols) > len(shown) {
+			ref += " 等"
+		}
+	}
+	return fmt.Sprintf("已完结节点同步新增归属改动（%s），待独立复核", ref)
 }
 
 func runBind(a *Args, rest []string) *Error {
@@ -98,6 +149,7 @@ func runBind(a *Args, rest []string) *Error {
 	symList := flattenValues(a.Strs("symbol"))
 	allSymbols := a.Bool("all-symbols")
 	keepStatus := a.Bool("keep-status")
+	markStale := a.Bool("mark-stale")
 	if repoName == "" || len(files) == 0 {
 		return fail("--repo and --file are required")
 	}
@@ -118,7 +170,7 @@ func runBind(a *Args, rest []string) *Error {
 		ops = append(ops, bindOp{
 			NodeID: id, RepoName: repoName, File: f, Symbols: symList,
 			AllSymbols: allSymbols, Partial: a.Str("partial"), Role: a.Str("role"),
-			Why: why, KeepStatus: keepStatus, Force: a.Bool("force"), Session: a.Str("session"),
+			Why: why, KeepStatus: keepStatus, MarkStale: markStale, Force: a.Bool("force"), Session: a.Str("session"),
 		})
 	}
 
@@ -140,8 +192,16 @@ func runBind(a *Args, rest []string) *Error {
 		if err := ctx.SaveBindings(bindings, "bind", id, detail); err != nil {
 			return err
 		}
-		if out.statusChanged {
-			if err := ctx.SaveDAG(dag, "node.status", id, "in_progress (first bind)"); err != nil {
+		if out.statusChanged || out.staleChanged {
+			action, detail := "node.status", "in_progress (first bind)"
+			if out.staleChanged {
+				if out.statusChanged {
+					detail += "; stale: " + out.staleDetail()
+				} else {
+					action, detail = "node.stale", out.staleDetail()
+				}
+			}
+			if err := ctx.SaveDAG(dag, action, id, detail); err != nil {
 				return err
 			}
 		}
@@ -182,8 +242,19 @@ func runBind(a *Args, rest []string) *Error {
 			}
 			sb.WriteString("  --keep-status: 节点状态保持 " + status + "\n")
 		}
-		sb.WriteString("  下一步: 改码后 `reqboard check --node " + id + "`；无 Orphan/Broken 再 `reqboard done " + id + "`。\n")
+		if out.staleChanged {
+			sb.WriteString("  --mark-stale: 已完结节点保持 " + n.Status + "，自动标 stale 交后续独立复核（refresh_stale）\n")
+		}
+		if out.staleChanged {
+			sb.WriteString("  下一步: 改码后 `reqboard check --node " + id + "`；已标 stale 等待独立复核（refresh_stale），勿重开或自签 done。\n")
+		} else {
+			sb.WriteString("  下一步: 改码后 `reqboard check --node " + id + "`；无 Orphan/Broken 再 `reqboard done " + id + "`。\n")
+		}
 		data := map[string]interface{}{"ok": true, "bindings": out.bound, "created": out.created, "updated": out.updated}
+		if out.staleChanged {
+			data["stale"] = true
+			data["stale_reason"] = out.staleReasons[id]
+		}
 		if len(out.bound) == 1 {
 			data["binding"] = out.bound[0]
 			data["updated"] = out.created == 0
@@ -280,7 +351,15 @@ func applyBindOps(cfg *model.Config, root string, dag *model.DAG, bindings *mode
 			return nil, &Error{Code: 1, Msg: "node is deprecated", Text: "[REQBOARD BLOCKED] 节点已 deprecated，禁止新增绑定；请清理残骸（To-Delete）而不是继续实现。\n"}
 		}
 		if n.Status == model.StatusDone {
-			return nil, &Error{Code: 1, Msg: "node is done", Text: "[REQBOARD BLOCKED] 节点已 done；如需返工请人类先 Review 打回。\n"}
+			if !op.KeepStatus || !op.MarkStale {
+				return nil, &Error{Code: 1, Msg: "node is done", Text: "[REQBOARD BLOCKED] 节点已 done；如需返工请人类先 Review 打回。若仅为同步本需求内新增归属，请显式使用 `reqboard bind --keep-status --mark-stale`（批量顶层设 keep_status: true, mark_stale: true）。\n"}
+			}
+			if n.Hold {
+				return nil, &Error{Code: 1, Msg: "node is done and hold", Text: fmt.Sprintf("[REQBOARD BLOCKED] 节点 %s 已 done 且被人工 hold，即使带 --keep-status --mark-stale 也禁止同步绑定；请先由人类解除 hold。\n", op.NodeID)}
+			}
+		}
+		if op.MarkStale && !op.KeepStatus {
+			return nil, &Error{Code: 1, Msg: "--mark-stale requires --keep-status", Text: "[REQBOARD BLOCKED] --mark-stale 必须与 --keep-status 同用：仅用于受控同步已 done（非 hold）节点的本需求内归属，保持 done 不变并标 stale 交独立复核。\n"}
 		}
 
 		fileLevel := false
@@ -373,6 +452,9 @@ func applyBindOps(cfg *model.Config, root string, dag *model.DAG, bindings *mode
 				out.nodeIDs = append(out.nodeIDs, op.NodeID)
 			}
 		}
+		if n.Status == model.StatusDone {
+			out.markStale(n, doneBindStaleReason(op.RepoName, storedFile, targets))
+		}
 		if n.Status == model.StatusPending && !op.KeepStatus {
 			n.Status = model.StatusInProgress
 			n.UpdatedAt = model.Now()
@@ -435,6 +517,7 @@ type batchBindItem struct {
 	Role       string   `json:"role"`
 	Why        string   `json:"why"`
 	KeepStatus bool     `json:"keep_status"`
+	MarkStale  bool     `json:"mark_stale"`
 	Force      bool     `json:"force"`
 }
 
@@ -443,6 +526,7 @@ type batchBindSpec struct {
 	UnbindBrokenNode string          `json:"unbind_broken_node"`
 	Unbind           []string        `json:"unbind"`
 	KeepStatus       bool            `json:"keep_status"`
+	MarkStale        bool            `json:"mark_stale"`
 	Bind             []batchBindItem `json:"bind"`
 }
 
@@ -466,7 +550,7 @@ func readBatchSpec(src string) (*batchBindSpec, *Error) {
 
 // buildBindOps validates and expands batch bind JSON items into flat bindOps.
 // Shared by `bind --batch` and `settle --batch` so both follow one schema.
-func buildBindOps(items []batchBindItem, defaultKeep, defaultForce bool, session, errPrefix string) ([]bindOp, *Error) {
+func buildBindOps(items []batchBindItem, defaultKeep, defaultMark, defaultForce bool, session, errPrefix string) ([]bindOp, *Error) {
 	ops := make([]bindOp, 0, len(items))
 	for i, item := range items {
 		nodeID := strings.TrimSpace(item.NodeID)
@@ -489,6 +573,7 @@ func buildBindOps(items []batchBindItem, defaultKeep, defaultForce bool, session
 			role = model.RoleImpl
 		}
 		keep := item.KeepStatus || defaultKeep
+		mark := item.MarkStale || defaultMark
 		for _, f := range files {
 			ops = append(ops, bindOp{
 				NodeID:     nodeID,
@@ -500,6 +585,7 @@ func buildBindOps(items []batchBindItem, defaultKeep, defaultForce bool, session
 				Role:       role,
 				Why:        strings.TrimSpace(item.Why),
 				KeepStatus: keep,
+				MarkStale:  mark,
 				Force:      item.Force || defaultForce,
 				Session:    session,
 			})
@@ -523,7 +609,7 @@ func runBindBatch(a *Args) *Error {
 	}
 
 	// Build ops up front so structural errors never touch the workspace.
-	ops, oe := buildBindOps(spec.Bind, spec.KeepStatus, a.Bool("force"), a.Str("session"), "bind")
+	ops, oe := buildBindOps(spec.Bind, spec.KeepStatus, spec.MarkStale, a.Bool("force"), a.Str("session"), "bind")
 	if oe != nil {
 		return oe
 	}
@@ -549,6 +635,19 @@ func runBindBatch(a *Args) *Error {
 		if oe != nil {
 			return oe
 		}
+		if spec.KeepStatus && spec.MarkStale {
+			for _, b := range removed {
+				n := dag.Node(b.NodeID)
+				if n == nil || n.Scope != model.ScopeMine || n.Status != model.StatusDone || n.Hold {
+					continue
+				}
+				reason := "已完结节点移除失效绑定，待独立复核"
+				if prev := out.staleReasons[n.ID]; prev != "" {
+					reason = prev + "；" + reason
+				}
+				out.markStale(n, reason)
+			}
+		}
 
 		changed := len(removed) > 0 || out.created > 0 || out.updated > 0
 		if changed {
@@ -564,8 +663,20 @@ func runBindBatch(a *Args) *Error {
 				return err
 			}
 		}
-		if out.statusChanged {
-			if err := ctx.SaveDAG(dag, "node.status", strings.Join(out.nodeIDs, ","), "in_progress (batch bind)"); err != nil {
+		if out.statusChanged || out.staleChanged {
+			action, detail := "node.status", "in_progress (batch bind)"
+			if out.staleChanged {
+				if out.statusChanged {
+					detail += "; stale: " + out.staleDetail()
+				} else {
+					action, detail = "node.stale", out.staleDetail()
+				}
+			}
+			dagNodeIDs := append([]string{}, out.nodeIDs...)
+			for _, id := range out.staleNodeIDs {
+				dagNodeIDs = appendUniqueStr(dagNodeIDs, id)
+			}
+			if err := ctx.SaveDAG(dag, action, strings.Join(dagNodeIDs, ","), detail); err != nil {
 				return err
 			}
 		}
@@ -609,10 +720,16 @@ func runBindBatch(a *Args) *Error {
 			}
 			sb.WriteString(fmt.Sprintf("    - 绑定 %s  %s:%s::%s  role=%s\n", b.ID, b.Repo, b.File, sym, b.Role))
 		}
+		if out.staleChanged {
+			sb.WriteString("  已标 stale: " + out.staleDetail() + "\n")
+		}
 		data := map[string]interface{}{
 			"ok": true, "unbound_broken": len(broken), "unbound": len(explicit), "unbound_total": len(removed),
 			"created": out.created, "updated": out.updated, "node_ids": nodeIDs,
 			"broken_bindings": broken, "bindings": out.bound,
+		}
+		if out.staleChanged {
+			data["stale_node_ids"] = out.staleNodeIDs
 		}
 		ctx.Emit(sb.String(), data)
 		return nil

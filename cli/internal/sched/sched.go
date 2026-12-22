@@ -193,10 +193,13 @@ func Compute(dag *model.DAG, bindings *model.Bindings, rep *audit.Report, opts O
 
 	var candidates []Item
 	seen := map[string]bool{}
-	eligible := func(n *model.Node) bool {
-		return n.Scope == model.ScopeMine && !n.Hold && n.Attempts < CircuitBreakerAttempts &&
-			n.Status != model.StatusDeprecated && (n.Status != model.StatusDone || n.Stale) && n.Status != model.StatusProposed &&
+	authorized := func(n *model.Node) bool {
+		return n != nil && n.Scope == model.ScopeMine && !n.Hold && n.Attempts < CircuitBreakerAttempts &&
+			n.Status != model.StatusDeprecated && n.Status != model.StatusProposed &&
 			!n.HasActiveWorker() && (opts.HasSource == nil || opts.HasSource(n))
+	}
+	eligible := func(n *model.Node) bool {
+		return authorized(n) && (n.Status != model.StatusDone || n.Stale)
 	}
 	for _, n := range dag.Nodes {
 		if n.HasActiveWorker() {
@@ -237,8 +240,8 @@ func Compute(dag *model.DAG, bindings *model.Bindings, rep *audit.Report, opts O
 			Instruction: fmt.Sprintf("删除上述残留代码后运行 `reqboard unbind <binding-id>`，直到 `reqboard check --all` 不再报 To-Delete（节点 %s 已 deprecated，不可 claim）", id),
 		})
 	}
-	if rep != nil && (len(rep.Broken) > 0 || len(rep.Orphan) > 0) {
-		if host := syncBindingsHost(dag, bindings, rep); host != nil {
+	if len(rep.Broken) > 0 || len(rep.Orphan) > 0 {
+		if host := syncBindingsHost(dag, bindings, rep, authorized); host != nil {
 			item := Item{
 				Priority: 0, Kind: "sync_bindings", NodeID: host.ID,
 				Title:       host.Title + " · 同步绑定归属",
@@ -539,19 +542,15 @@ func Compute(dag *model.DAG, bindings *model.Bindings, rep *audit.Report, opts O
 	return p
 }
 
-const syncBindingsInstruction = "仅维护 `.reqboard/` 绑定归属：核对最新代码与 commit，对失效绑定执行 `reqboard unbind <binding-id>` 或改绑到真实符号，对需求内新增/未归因改动执行 `reqboard bind` / `reqboard bind-batch` 绑定到对应功能节点，直到 `reqboard check --all` 归零；严禁使用 `git checkout` 回退、修改或删除任何人类业务代码；确属与本需求无关的越界改动时不动代码并升级人工确认（human_required）。"
+const syncBindingsInstruction = "仅维护 `.reqboard/` 绑定归属：先核对代码、commit 与目标状态，仅处理本次报告中的 Broken/Orphan；失效绑定用 `reqboard unbind <binding-id>` 解除或改绑。对非 done 节点用 `reqboard bind --keep-status` 或 `reqboard bind --batch -`（顶层设 keep_status:true）；对已 done（非 hold）的 mine 节点同步本需求内新改动或失效绑定，用 `reqboard bind --keep-status --mark-stale` 或 `reqboard bind --batch -`（顶层设 keep_status:true, mark_stale:true），保持 done 不重开、不自签 done，由 CLI 自动标 stale 交后续独立复核（refresh_stale）。目标为 proposed 或 hold 时不改其归属或状态；严禁 `node update` 改 status、严禁重开再 done、严禁自行 `reqboard done`、严禁先 unbind 再发现无法重绑。以 `reqboard check --all` 复核本次 Broken/Orphan，不以清零其他门禁为目标。严禁 `git checkout` 回退、修改或删除业务代码；确属超出本需求 PRD 的越界改动时不动代码并升级人工确认（human_required）。"
 
 // syncBindingsHost selects one real mine node as the workspace-level host for
 // the single P0 sync_bindings maintenance candidate. Preference order:
 // broken-binding owner, orphan-diff in-scope owner, then first schedulable mine
 // node by ID. Out-of-scope/deprecated/held/actively-leased nodes never host.
-func syncBindingsHost(dag *model.DAG, bindings *model.Bindings, rep *audit.Report) *model.Node {
+func syncBindingsHost(dag *model.DAG, bindings *model.Bindings, rep *audit.Report, eligible func(*model.Node) bool) *model.Node {
 	if dag == nil || rep == nil {
 		return nil
-	}
-	eligible := func(n *model.Node) bool {
-		return n != nil && n.Scope == model.ScopeMine &&
-			n.Status != model.StatusDeprecated && !n.Hold && !n.HasActiveWorker()
 	}
 	if len(rep.Broken) > 0 {
 		for _, bb := range rep.Broken {

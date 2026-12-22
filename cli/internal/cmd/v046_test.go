@@ -82,6 +82,37 @@ func TestClaimOutRequiresPathWithoutMutatingState(t *testing.T) {
 	}
 }
 
+func TestClaimEmitsOneEventAndUndoesLeaseAndNodeTogether(t *testing.T) {
+	f := setupCLI(t)
+	mustCLI(t, f.root, "claim", "rb-a", "--session", "worker-1", "--lease", "api:svc/**")
+	events, err := f.store.Events(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var details []string
+	for _, event := range events {
+		if event.Action == "claim" && event.NodeID == "rb-a" {
+			details = append(details, event.Detail)
+		}
+	}
+	if len(details) != 1 || details[0] != "session=worker-1" {
+		t.Fatalf("one claim should emit one event with the session, got %v", details)
+	}
+	mustCLI(t, f.root, "undo")
+	dag, err := f.store.LoadDAG()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings, err := f.store.LoadBindings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := dag.Node("rb-a")
+	if node.Status != model.StatusPending || node.SessionID != "" || bindings.LeaseFor(node.ID) != nil {
+		t.Fatalf("one undo must restore node and lease: %+v, %+v", node, bindings.Leases)
+	}
+}
+
 func TestReviewPackOutWritesPureBriefAndCompactReceipt(t *testing.T) {
 	f := setupCLI(t)
 	testutil.Write(t, filepath.Join(f.repoPath, "svc", "feat.go"), "package svc\n\nfunc HandleOrder() int { return 42 }\n")

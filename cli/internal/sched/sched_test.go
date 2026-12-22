@@ -662,3 +662,57 @@ func TestSyncBindingsDefersWhenWorkspaceHasActiveWorker(t *testing.T) {
 		t.Fatalf("status = %s, want RUNNING", p.Status)
 	}
 }
+
+func TestSyncBindingsRequiresAuthorizedHost(t *testing.T) {
+	dag := model.NewDAG("req")
+	testutil.AddNode(dag, "proposal", "Proposed", model.ScopeMine, model.StatusProposed)
+	broken := testutil.AddNode(dag, "broken", "Broken", model.ScopeMine, model.StatusPending)
+	broken.Attempts = CircuitBreakerAttempts
+	testutil.AddNode(dag, "no-source", "No source", model.ScopeMine, model.StatusPending)
+	report := &audit.Report{Broken: []audit.BrokenBinding{{NodeID: "proposal"}}}
+	options := Options{HasSource: func(node *model.Node) bool { return node.ID != "no-source" }}
+	plan := Compute(dag, model.NewBindings(), report, options)
+	if len(plan.Items) != 0 {
+		t.Fatalf("maintenance bypassed dispatch gates: %+v", plan.Items)
+	}
+	testutil.AddNode(dag, "eligible", "Authorized", model.ScopeMine, model.StatusDone)
+	plan = Compute(dag, model.NewBindings(), report, options)
+	if len(plan.Items) != 1 || plan.Items[0].NodeID != "eligible" ||
+		plan.Items[0].Kind != "sync_bindings" {
+		t.Fatalf("expected maintenance on the authorized host: %+v", plan.Items)
+	}
+}
+
+func TestSyncBindingsInAllDoneWorkspacePicksDoneHost(t *testing.T) {
+	dag := model.NewDAG("req")
+	testutil.AddNode(dag, "rb-done-b", "Done B", model.ScopeMine, model.StatusDone)
+	testutil.AddNode(dag, "rb-done-a", "Done A", model.ScopeMine, model.StatusDone)
+	held := testutil.AddNode(dag, "rb-hold", "Held", model.ScopeMine, model.StatusDone)
+	held.Hold = true
+	testutil.AddNode(dag, "rb-proposal", "Proposed", model.ScopeMine, model.StatusProposed)
+	testutil.AddNode(dag, "rb-oos", "Out of scope", model.ScopeOutOfScope, model.StatusDone)
+	testutil.AddNode(dag, "rb-deprecated", "Deprecated", model.ScopeMine, model.StatusDeprecated)
+	noSource := testutil.AddNode(dag, "rb-no-source", "No source", model.ScopeMine, model.StatusDone)
+
+	report := &audit.Report{
+		Broken: []audit.BrokenBinding{{BindingID: "bd-hold", NodeID: "rb-hold", Repo: "api", File: "a.go", Symbol: "Old"}},
+		Orphan: []audit.Entry{{Repo: "api", File: "a.go", Symbol: "New"}},
+	}
+	options := Options{MaxParallel: 10, HasSource: func(node *model.Node) bool {
+		return node.ID != noSource.ID
+	}}
+	plan := Compute(dag, model.NewBindings(), report, options)
+	if len(plan.Items) != 1 {
+		t.Fatalf("expected one sync_bindings item in all-done workspace, got %+v", plan.Items)
+	}
+	item := plan.Items[0]
+	if item.Priority != 0 || item.Kind != "sync_bindings" || item.NodeID != "rb-done-a" {
+		t.Fatalf("unexpected all-done sync_bindings item: %+v", item)
+	}
+	for _, want := range []string{"--keep-status --mark-stale", "mark_stale:true", "refresh_stale",
+		"proposed", "hold", "node update", "reqboard done", "git checkout", "human_required"} {
+		if !strings.Contains(item.Instruction, want) {
+			t.Fatalf("instruction missing %q: %s", want, item.Instruction)
+		}
+	}
+}
