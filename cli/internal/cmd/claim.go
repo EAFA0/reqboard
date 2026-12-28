@@ -224,7 +224,7 @@ func buildClaimInlinePayload(
 		sb.WriteString("  描述: " + n.Description + "\n")
 	}
 	writeClaimInlineBodySections(&sb, n, dag, doc, sources, redlines, in, nodeBindings, notes)
-	sb.WriteString("\n—— 实施规则 ——\n按需求和剪枝约束实现，执行定向验证。\n")
+	sb.WriteString("\n—— 实施规则 ——\n按需求和剪枝约束实现，执行定向验证；增量功能若需改写共享主干控制流或既有兄弟模块行为（非纯注册/接线/透传）且未明确授权，先停手回报确认，不自行推断下沉。\n")
 	fmt.Fprintf(&sb, "绑定生产改动：reqboard bind %s --repo <r> --file <f> --symbol <s> --role impl|mock|helper --why <理由>\n", n.ID)
 	fmt.Fprintf(&sb, "完结：reqboard done %s --evidence <证据>；仍有阻塞时更新 implemented 或 mocked 并释放租约。\n", n.ID)
 	return sb.String()
@@ -261,7 +261,7 @@ func buildClaimPureBrief(
 	if n.IsVerification() && len(notes) == 0 {
 		sb.WriteString("按验收口径验证，回报场景、实测结果和缺陷位置。\n")
 	} else {
-		sb.WriteString("按依据和剪枝约束实现并验证。回报改动导读、生产文件/符号与归因理由（impl/mock/helper）、证据及遗留问题。\n")
+		sb.WriteString("按依据和剪枝约束实现并验证；增量功能若需改写共享主干控制流或既有兄弟模块行为（非纯注册/接线/透传）且未明确授权，先停手回报确认，不自行推断下沉。回报改动导读、生产文件/符号与归因理由（impl/mock/helper）、证据及遗留问题。\n")
 	}
 	sb.WriteString("控制面由调度者维护。\n")
 	return sb.String()

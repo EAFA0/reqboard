@@ -33,6 +33,7 @@ func TestClaimOutWritesPureBusinessBriefAndCompactReceipt(t *testing.T) {
 		"—— 需求原文",
 		"## 任务与回报",
 		"控制面由调度者维护",
+		"增量功能若需改写共享主干控制流或既有兄弟模块行为（非纯注册/接线/透传）且未明确授权，先停手回报确认，不自行推断下沉",
 	} {
 		if !strings.Contains(brief, want) {
 			t.Fatalf("pure brief missing %q:\n%s", want, brief)
@@ -137,6 +138,8 @@ func TestReviewPackOutWritesPureBriefAndCompactReceipt(t *testing.T) {
 		"HandleOrder",
 		"## 只读审查",
 		"控制面由调度者维护",
+		"区分纯注册/接线/透传与改写共享控制流或既有兄弟模块行为",
+		"不得以“必要接入点”放行",
 	} {
 		if !strings.Contains(brief, want) {
 			t.Fatalf("review brief missing %q:\n%s", want, brief)

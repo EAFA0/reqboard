@@ -130,4 +130,13 @@ func TestReviewPackPrioritizesModifiedBaseSymbolsAndAntiSelfEndorsement(t *testi
 	if !strings.Contains(brief, "不能作为需求依据") {
 		t.Fatalf("review-pack brief should include anti-self-endorsement rule:\n%s", brief)
 	}
+	for _, want := range []string{
+		"区分纯注册/接线/透传与改写共享控制流/既有兄弟行为",
+		"无明确方案或人类决策背书即判越界",
+		"不得以“必要接入点”放行",
+	} {
+		if !strings.Contains(brief, want) {
+			t.Fatalf("review-pack brief missing tightened boundary rule %q:\n%s", want, brief)
+		}
+	}
 }

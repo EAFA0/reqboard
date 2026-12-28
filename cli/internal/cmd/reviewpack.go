@@ -354,7 +354,7 @@ func buildReviewPack(ctx *Ctx, cfg *model.Config, dag *model.DAG, bindings *mode
 		}
 	} else {
 		if len(modifiedSections) > 0 {
-			sb.WriteString(fmt.Sprintf("\n—— 存量符号修改 / 删除（相对 base，共 %d 个 — 优先核对是否只为本功能点服务） ——\n", len(modifiedSections)))
+			sb.WriteString(fmt.Sprintf("\n—— 存量符号修改 / 删除（相对 base，共 %d 个 — 区分纯注册/接线/透传与改写共享控制流/既有兄弟行为） ——\n", len(modifiedSections)))
 			for _, sec := range modifiedSections {
 				writeSection(&sb, sec)
 			}
@@ -367,10 +367,10 @@ func buildReviewPack(ctx *Ctx, cfg *model.Config, dag *model.DAG, bindings *mode
 		}
 	}
 	if pureBrief {
-		sb.WriteString("\n## 只读审查\n按来源和剪枝约束核对变更，优先审存量修改/删除。查越界、逻辑缺陷、Mock 和冗余。本分支代码和测试不能作为需求依据；按来源锚点或文件/符号回报问题与期望，或给出通过结论。控制面由调度者维护。\n")
+		sb.WriteString("\n## 只读审查\n按来源和剪枝约束核对变更，优先审存量修改/删除。区分纯注册/接线/透传与改写共享控制流或既有兄弟模块行为：后者即便 PRD 有产品级表述，无明确方案或人类决策背书即判越界（不得以“必要接入点”放行）；同时查逻辑缺陷、Mock 和冗余。本分支代码和测试不能作为需求依据；按来源锚点或文件/符号回报问题与期望，或给出通过结论。控制面由调度者维护。\n")
 	} else {
 		sb.WriteString("\n—— 快审提示 ——\n")
-		sb.WriteString("  对照全局/局部剪枝约束与置顶「存量符号修改 / 删除」核查：是否只为本功能点服务、有无无据加戏（本分支代码/注释/单测不得自我背书）、逻辑漏洞或遗留 Mock。\n")
+		sb.WriteString("  对照全局/局部剪枝约束与置顶「存量符号修改 / 删除」核查：区分纯注册/接线/透传与改写共享控制流/既有兄弟行为（后者无明确方案或人类决策背书即判越界，不得以“必要接入点”放行）、有无无据加戏（本分支代码/注释/单测不得自我背书）、逻辑漏洞或遗留 Mock。\n")
 	}
 
 	if pureBrief {
